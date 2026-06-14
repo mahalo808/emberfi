@@ -24,7 +24,7 @@ import {
 import { monteCarlo, sequenceStressTest } from "./lib/montecarlo.js";
 import { STATES, exitTaxEstimate } from "./lib/statetax.js";
 import { CURRENCIES, findCurrency } from "./lib/currency.js";
-import { encodeState, decodeState } from "./lib/share.js";
+import { buildShareUrl, readStateFromHash } from "./lib/share.js";
 
 const MODES = [
   { id: "standard", label: "Standard", blurb: "Portfolio fully funds your spending." },
@@ -33,39 +33,34 @@ const MODES = [
   { id: "coast", label: "Coast", blurb: "Stop contributing; let compounding finish." },
 ];
 
+// Expat destinations are foreign only — each maps to its local currency so the
+// tool never implies "retiring inside the USA / in USD".
 const EXPAT_COUNTRIES = [
-  { name: "Portugal", factor: 0.55 },
-  { name: "Mexico", factor: 0.5 },
-  { name: "Thailand", factor: 0.4 },
-  { name: "Spain", factor: 0.6 },
-  { name: "Vietnam", factor: 0.38 },
-  { name: "Costa Rica", factor: 0.6 },
-  { name: "Greece", factor: 0.58 },
-  { name: "Japan", factor: 0.72 },
-  { name: "Custom", factor: null },
+  { name: "Portugal", factor: 0.55, currency: "EUR" },
+  { name: "Mexico", factor: 0.5, currency: "MXN" },
+  { name: "Thailand", factor: 0.4, currency: "THB" },
+  { name: "Spain", factor: 0.6, currency: "EUR" },
+  { name: "Vietnam", factor: 0.38, currency: "VND" },
+  { name: "Costa Rica", factor: 0.6, currency: "CRC" },
+  { name: "Greece", factor: 0.58, currency: "EUR" },
+  { name: "Japan", factor: 0.72, currency: "JPY" },
+  { name: "Custom", factor: null, currency: "EUR" },
 ];
 
-const DEFAULTS = {
-  mode: "standard",
-  boglehead: false,
+// Example values shown as ghost text (placeholders) and used as a fallback in
+// calculations until you type your own. Nothing is prefilled — the page loads
+// as a clean slate every time (unless opened from a share link).
+const EXAMPLES = {
   currentAge: 32,
   retireAge: 50,
   startingBalance: 60000,
   annualContribution: 30000,
   annualSpending: 50000,
   baristaIncome: 20000,
-  country: "Portugal",
   customFactor: 0.5,
-  currency: "USD",
-  returnOverride: null,
-  inflationAware: false,
-  taxRate: 15,
-  fromState: "CA",
-  toState: "TX",
   taxableIncome: 150000,
   unrealizedGains: 200000,
-  theme: "dark",
-  streams: [],
+  residencyDays: 183,
 };
 
 const tooltipStyle = {
@@ -75,7 +70,12 @@ const tooltipStyle = {
   color: "var(--text)",
 };
 
-function NumberField({ label, value, onChange, prefix, suffix, step = 1000, min = 0 }) {
+const num = (v, fallback) => {
+  const n = parseFloat(v);
+  return Number.isFinite(n) ? n : fallback;
+};
+
+function NumberField({ label, value, onChange, placeholder, prefix, suffix, step = 1000 }) {
   return (
     <label className="field">
       <span className="field__label">{label}</span>
@@ -83,10 +83,11 @@ function NumberField({ label, value, onChange, prefix, suffix, step = 1000, min 
         {prefix && <span className="field__affix">{prefix}</span>}
         <input
           type="number"
+          inputMode="decimal"
           value={value}
-          min={min}
+          placeholder={placeholder}
           step={step}
-          onChange={(e) => onChange(Number(e.target.value))}
+          onChange={(e) => onChange(e.target.value)}
         />
         {suffix && <span className="field__affix">{suffix}</span>}
       </div>
@@ -95,36 +96,42 @@ function NumberField({ label, value, onChange, prefix, suffix, step = 1000, min 
 }
 
 export default function App() {
-  const initial = useMemo(
-    () => ({ ...DEFAULTS, ...decodeState(window.location.search) }),
-    []
-  );
+  // Clean slate on load; only hydrate if a share link is present in the hash.
+  const shared = useMemo(() => readStateFromHash() || {}, []);
+  const s = (key, fallback) =>
+    shared[key] !== undefined && shared[key] !== null ? shared[key] : fallback;
+  const sStr = (key) =>
+    shared[key] !== undefined && shared[key] !== null && shared[key] !== ""
+      ? String(shared[key])
+      : "";
 
-  const [mode, setMode] = useState(initial.mode);
-  const [boglehead, setBoglehead] = useState(initial.boglehead);
-  const [theme, setTheme] = useState(initial.theme);
+  const [mode, setMode] = useState(s("mode", "standard"));
+  const [boglehead, setBoglehead] = useState(s("boglehead", false));
+  const [theme, setTheme] = useState(s("theme", "dark"));
 
-  const [currentAge, setCurrentAge] = useState(initial.currentAge);
-  const [retireAge, setRetireAge] = useState(initial.retireAge);
-  const [startingBalance, setStartingBalance] = useState(initial.startingBalance);
-  const [annualContribution, setAnnualContribution] = useState(initial.annualContribution);
-  const [annualSpending, setAnnualSpending] = useState(initial.annualSpending);
+  const [currentAge, setCurrentAge] = useState(sStr("currentAge"));
+  const [retireAge, setRetireAge] = useState(sStr("retireAge"));
+  const [startingBalance, setStartingBalance] = useState(sStr("startingBalance"));
+  const [annualContribution, setAnnualContribution] = useState(sStr("annualContribution"));
+  const [annualSpending, setAnnualSpending] = useState(sStr("annualSpending"));
 
-  const [baristaIncome, setBaristaIncome] = useState(initial.baristaIncome);
-  const [country, setCountry] = useState(initial.country);
-  const [customFactor, setCustomFactor] = useState(initial.customFactor);
-  const [currency, setCurrency] = useState(initial.currency);
+  const [baristaIncome, setBaristaIncome] = useState(sStr("baristaIncome"));
+  const [country, setCountry] = useState(s("country", "Portugal"));
+  const [customFactor, setCustomFactor] = useState(sStr("customFactor"));
+  const [currencyOverride, setCurrencyOverride] = useState(s("currency", null));
 
-  const [returnOverride, setReturnOverride] = useState(initial.returnOverride);
-  const [inflationAware, setInflationAware] = useState(initial.inflationAware);
-  const [taxRate, setTaxRate] = useState(initial.taxRate);
+  const [returnOverride, setReturnOverride] = useState(s("returnOverride", null));
+  const [inflationAware, setInflationAware] = useState(s("inflationAware", false));
+  const [taxRate, setTaxRate] = useState(s("taxRate", 15));
 
-  const [streams, setStreams] = useState(initial.streams);
+  const [streams, setStreams] = useState(Array.isArray(shared.streams) ? shared.streams : []);
 
-  const [fromState, setFromState] = useState(initial.fromState);
-  const [toState, setToState] = useState(initial.toState);
-  const [taxableIncome, setTaxableIncome] = useState(initial.taxableIncome);
-  const [unrealizedGains, setUnrealizedGains] = useState(initial.unrealizedGains);
+  const [fromState, setFromState] = useState(s("fromState", "CA"));
+  const [toState, setToState] = useState(s("toState", "TX"));
+  const [taxableIncome, setTaxableIncome] = useState(sStr("taxableIncome"));
+  const [unrealizedGains, setUnrealizedGains] = useState(sStr("unrealizedGains"));
+  const [residencyDays, setResidencyDays] = useState(sStr("residencyDays"));
+  const [sellBeforeMove, setSellBeforeMove] = useState(s("sellBeforeMove", false));
 
   const [showMonteCarlo, setShowMonteCarlo] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -135,25 +142,36 @@ export default function App() {
   const preset = boglehead ? BOGLEHEAD_PRESET : STANDARD_PRESET;
   const annualReturn = returnOverride ?? preset.realReturn;
   const swr = preset.swr;
-
-  // Effective tax drag: withdrawals are taxed, so you need a bigger portfolio.
   const taxFactor = inflationAware ? 1 / (1 - taxRate / 100) : 1;
 
-  // Persist theme + sync URL whenever inputs change.
+  // Resolved numeric values: your input, or the ghost-text example as fallback.
+  const currentAgeN = num(currentAge, EXAMPLES.currentAge);
+  const retireAgeN = num(retireAge, EXAMPLES.retireAge);
+  const startingBalanceN = num(startingBalance, EXAMPLES.startingBalance);
+  const annualContributionN = num(annualContribution, EXAMPLES.annualContribution);
+  const annualSpendingN = num(annualSpending, EXAMPLES.annualSpending);
+  const baristaIncomeN = num(baristaIncome, EXAMPLES.baristaIncome);
+  const customFactorN = num(customFactor, EXAMPLES.customFactor);
+  const taxableIncomeN = num(taxableIncome, EXAMPLES.taxableIncome);
+  const unrealizedGainsN = num(unrealizedGains, EXAMPLES.unrealizedGains);
+  const residencyDaysN = num(residencyDays, EXAMPLES.residencyDays);
+
+  const countryMeta = useMemo(
+    () => EXPAT_COUNTRIES.find((c) => c.name === country) ?? EXPAT_COUNTRIES[0],
+    [country]
+  );
+  const currency = currencyOverride ?? countryMeta.currency;
+
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
 
+  // Strip a share hash after loading so a plain refresh is a clean slate.
   useEffect(() => {
-    const snapshot = {
-      mode, boglehead, currentAge, retireAge, startingBalance, annualContribution,
-      annualSpending, baristaIncome, country, customFactor, currency, returnOverride,
-      inflationAware, taxRate, fromState, toState, taxableIncome, unrealizedGains,
-      theme, streams,
-    };
-    const qs = encodeState(snapshot);
-    window.history.replaceState(null, "", `${window.location.pathname}?${qs}`);
-  });
+    if (window.location.hash.includes("s=")) {
+      window.history.replaceState(null, "", window.location.pathname);
+    }
+  }, []);
 
   useEffect(() => {
     const handler = (e) => {
@@ -164,71 +182,62 @@ export default function App() {
     return () => window.removeEventListener("beforeinstallprompt", handler);
   }, []);
 
-  const colFactor = useMemo(() => {
-    const found = EXPAT_COUNTRIES.find((c) => c.name === country);
-    if (!found) return 1;
-    return found.factor === null ? customFactor : found.factor;
-  }, [country, customFactor]);
-
-  const baseSpending = useMemo(() => {
-    if (mode === "expat") return annualSpending * colFactor;
-    return annualSpending;
-  }, [mode, annualSpending, colFactor]);
+  const colFactor = countryMeta.factor === null ? customFactorN : countryMeta.factor;
+  const baseSpending = mode === "expat" ? annualSpendingN * colFactor : annualSpendingN;
 
   const fullTarget = useMemo(() => {
     if (mode === "barista")
-      return baristaFireNumber(annualSpending, baristaIncome, swr) * taxFactor;
-    if (mode === "expat") return expatFireNumber(annualSpending, colFactor, swr) * taxFactor;
-    return fireNumber(annualSpending, swr) * taxFactor;
-  }, [mode, annualSpending, baristaIncome, colFactor, swr, taxFactor]);
+      return baristaFireNumber(annualSpendingN, baristaIncomeN, swr) * taxFactor;
+    if (mode === "expat") return expatFireNumber(annualSpendingN, colFactor, swr) * taxFactor;
+    return fireNumber(annualSpendingN, swr) * taxFactor;
+  }, [mode, annualSpendingN, baristaIncomeN, colFactor, swr, taxFactor]);
 
-  // In Coast mode the headline number is how much you need *today* to coast.
   const target = useMemo(() => {
     if (mode === "coast") {
-      return coastFireNumber({ fullTarget, currentAge, retireAge, annualReturn });
+      return coastFireNumber({ fullTarget, currentAge: currentAgeN, retireAge: retireAgeN, annualReturn });
     }
     return fullTarget;
-  }, [mode, fullTarget, currentAge, retireAge, annualReturn]);
+  }, [mode, fullTarget, currentAgeN, retireAgeN, annualReturn]);
 
   const { series, reachedYear } = useMemo(
     () =>
       projectToFire({
-        currentAge,
-        startingBalance,
-        annualContribution,
+        currentAge: currentAgeN,
+        startingBalance: startingBalanceN,
+        annualContribution: annualContributionN,
         annualReturn,
         target,
         streams,
       }),
-    [currentAge, startingBalance, annualContribution, annualReturn, target, streams]
+    [currentAgeN, startingBalanceN, annualContributionN, annualReturn, target, streams]
   );
 
   const mc = useMemo(() => {
     if (!showMonteCarlo) return null;
     const years = Math.min(Math.max((reachedYear ?? 30) + 5, 20), 50);
     return monteCarlo({
-      currentAge,
-      startingBalance,
-      annualContribution,
+      currentAge: currentAgeN,
+      startingBalance: startingBalanceN,
+      annualContribution: annualContributionN,
       meanReturn: annualReturn,
       volatility: preset.volatility,
       target,
       streams,
       years,
     });
-  }, [showMonteCarlo, currentAge, startingBalance, annualContribution, annualReturn, preset.volatility, target, streams, reachedYear]);
+  }, [showMonteCarlo, currentAgeN, startingBalanceN, annualContributionN, annualReturn, preset.volatility, target, streams, reachedYear]);
 
   const stress = useMemo(
     () =>
       sequenceStressTest({
-        currentAge,
-        startingBalance,
-        annualContribution,
+        currentAge: currentAgeN,
+        startingBalance: startingBalanceN,
+        annualContribution: annualContributionN,
         annualReturn,
         target,
         streams,
       }),
-    [currentAge, startingBalance, annualContribution, annualReturn, target, streams]
+    [currentAgeN, startingBalanceN, annualContributionN, annualReturn, target, streams]
   );
 
   const exit = useMemo(
@@ -236,17 +245,19 @@ export default function App() {
       exitTaxEstimate({
         fromCode: fromState,
         toCode: toState,
-        taxableIncome,
-        unrealizedGains,
+        taxableIncome: taxableIncomeN,
+        unrealizedGains: sellBeforeMove ? unrealizedGainsN : 0,
+        realizeBeforeMove: true,
         horizonYears: 30,
       }),
-    [fromState, toState, taxableIncome, unrealizedGains]
+    [fromState, toState, taxableIncomeN, unrealizedGainsN, sellBeforeMove]
   );
 
-  const fireAge = reachedYear !== null ? currentAge + reachedYear : null;
+  const residencyOk = residencyDaysN >= 183;
+  const fireAge = reachedYear !== null ? currentAgeN + reachedYear : null;
   const localCur = findCurrency(currency);
   const localTarget = target * localCur.perUsd;
-  const progress = target > 0 ? Math.min(startingBalance / target, 1) : 0;
+  const progress = target > 0 ? Math.min(startingBalanceN / target, 1) : 0;
 
   // ---- streams editing ----
   const addStream = (type) =>
@@ -257,18 +268,27 @@ export default function App() {
         label: type === "income" ? "Side income" : "Big expense",
         type,
         amount: type === "income" ? 12000 : 10000,
-        startAge: currentAge + 5,
-        endAge: type === "income" ? currentAge + 15 : currentAge + 6,
+        startAge: currentAgeN + 5,
+        endAge: type === "income" ? currentAgeN + 15 : currentAgeN + 6,
       },
     ]);
   const updateStream = (id, patch) =>
-    setStreams((prev) => prev.map((s) => (s.id === id ? { ...s, ...patch } : s)));
-  const removeStream = (id) => setStreams((prev) => prev.filter((s) => s.id !== id));
+    setStreams((prev) => prev.map((x) => (x.id === id ? { ...x, ...patch } : x)));
+  const removeStream = (id) => setStreams((prev) => prev.filter((x) => x.id !== id));
 
   // ---- share / export ----
+  const snapshot = () => ({
+    mode, boglehead, theme,
+    currentAge, retireAge, startingBalance, annualContribution, annualSpending,
+    baristaIncome, country, customFactor, currency: currencyOverride,
+    returnOverride, inflationAware, taxRate,
+    fromState, toState, taxableIncome, unrealizedGains, residencyDays, sellBeforeMove,
+    streams,
+  });
+
   const copyShareLink = async () => {
     try {
-      await navigator.clipboard.writeText(window.location.href);
+      await navigator.clipboard.writeText(buildShareUrl(snapshot()));
       setCopied(true);
       setTimeout(() => setCopied(false), 1800);
     } catch {
@@ -298,10 +318,7 @@ export default function App() {
     setInstallEvent(null);
   };
 
-  const reset = () => {
-    window.history.replaceState(null, "", window.location.pathname);
-    window.location.reload();
-  };
+  const reset = () => window.location.reload();
 
   return (
     <div className="app">
@@ -368,30 +385,30 @@ export default function App() {
           </label>
 
           <div className="grid">
-            <NumberField label="Current age" value={currentAge} onChange={setCurrentAge} step={1} suffix="yrs" />
-            <NumberField label="Current savings" value={startingBalance} onChange={setStartingBalance} prefix="$" />
-            <NumberField label="Annual contribution" value={annualContribution} onChange={setAnnualContribution} prefix="$" />
-            <NumberField label="Annual spending" value={annualSpending} onChange={setAnnualSpending} prefix="$" />
+            <NumberField label="Current age" value={currentAge} onChange={setCurrentAge} placeholder={`${EXAMPLES.currentAge}`} step={1} suffix="yrs" />
+            <NumberField label="Current savings" value={startingBalance} onChange={setStartingBalance} placeholder={`${EXAMPLES.startingBalance}`} prefix="$" />
+            <NumberField label="Annual contribution" value={annualContribution} onChange={setAnnualContribution} placeholder={`${EXAMPLES.annualContribution}`} prefix="$" />
+            <NumberField label="Annual spending" value={annualSpending} onChange={setAnnualSpending} placeholder={`${EXAMPLES.annualSpending}`} prefix="$" />
           </div>
 
           {mode === "barista" && (
             <div className="grid">
-              <NumberField label="Part-time / barista income" value={baristaIncome} onChange={setBaristaIncome} prefix="$" />
+              <NumberField label="Part-time / barista income" value={baristaIncome} onChange={setBaristaIncome} placeholder={`${EXAMPLES.baristaIncome}`} prefix="$" />
             </div>
           )}
 
           {mode === "coast" && (
             <div className="grid">
-              <NumberField label="Target retirement age" value={retireAge} onChange={setRetireAge} step={1} suffix="yrs" />
+              <NumberField label="Target retirement age" value={retireAge} onChange={setRetireAge} placeholder={`${EXAMPLES.retireAge}`} step={1} suffix="yrs" />
             </div>
           )}
 
           {mode === "expat" && (
             <div className="grid">
               <label className="field">
-                <span className="field__label">Destination</span>
+                <span className="field__label">Destination (abroad)</span>
                 <div className="field__input">
-                  <select value={country} onChange={(e) => setCountry(e.target.value)}>
+                  <select value={country} onChange={(e) => { setCountry(e.target.value); setCurrencyOverride(null); }}>
                     {EXPAT_COUNTRIES.map((c) => (
                       <option key={c.name} value={c.name}>
                         {c.name}
@@ -404,7 +421,7 @@ export default function App() {
               <label className="field">
                 <span className="field__label">Display currency</span>
                 <div className="field__input">
-                  <select value={currency} onChange={(e) => setCurrency(e.target.value)}>
+                  <select value={currency} onChange={(e) => setCurrencyOverride(e.target.value)}>
                     {CURRENCIES.map((c) => (
                       <option key={c.code} value={c.code}>
                         {c.code} — {c.label}
@@ -414,7 +431,7 @@ export default function App() {
                 </div>
               </label>
               {country === "Custom" && (
-                <NumberField label="Cost-of-living factor" value={customFactor} onChange={setCustomFactor} step={0.05} suffix="× US" />
+                <NumberField label="Cost-of-living factor" value={customFactor} onChange={setCustomFactor} placeholder={`${EXAMPLES.customFactor}`} step={0.05} suffix="× US" />
               )}
             </div>
           )}
@@ -478,33 +495,33 @@ export default function App() {
                 their own start/end ages.
               </p>
             )}
-            {streams.map((s) => (
-              <div className={`stream stream--${s.type}`} key={s.id}>
+            {streams.map((x) => (
+              <div className={`stream stream--${x.type}`} key={x.id}>
                 <input
                   className="stream__name"
-                  value={s.label}
-                  onChange={(e) => updateStream(s.id, { label: e.target.value })}
+                  value={x.label}
+                  onChange={(e) => updateStream(x.id, { label: e.target.value })}
                 />
                 <div className="stream__fields">
                   <label>
                     <span>$ / yr</span>
-                    <input type="number" step="1000" value={s.amount} onChange={(e) => updateStream(s.id, { amount: Number(e.target.value) })} />
+                    <input type="number" step="1000" value={x.amount} onChange={(e) => updateStream(x.id, { amount: Number(e.target.value) })} />
                   </label>
                   <label>
                     <span>from age</span>
-                    <input type="number" value={s.startAge} onChange={(e) => updateStream(s.id, { startAge: Number(e.target.value) })} />
+                    <input type="number" value={x.startAge} onChange={(e) => updateStream(x.id, { startAge: Number(e.target.value) })} />
                   </label>
                   <label>
                     <span>to age</span>
-                    <input type="number" value={s.endAge} onChange={(e) => updateStream(s.id, { endAge: Number(e.target.value) })} />
+                    <input type="number" value={x.endAge} onChange={(e) => updateStream(x.id, { endAge: Number(e.target.value) })} />
                   </label>
-                  <button className="stream__del" onClick={() => removeStream(s.id)} aria-label="Remove">×</button>
+                  <button className="stream__del" onClick={() => removeStream(x.id)} aria-label="Remove">×</button>
                 </div>
               </div>
             ))}
           </div>
 
-          <button className="link-reset" onClick={reset}>Reset to defaults</button>
+          <button className="link-reset" onClick={reset}>Reset to a clean slate</button>
         </section>
 
         <section className="panel results" ref={captureRef}>
@@ -514,7 +531,7 @@ export default function App() {
               <span className="stat__value">{formatCurrency(target)}</span>
               <span className="stat__hint">
                 {mode === "coast"
-                  ? `Have this by age ${currentAge}, then coast to ${formatCurrency(fullTarget)}`
+                  ? `Have this by age ${currentAgeN}, then coast to ${formatCurrency(fullTarget)}`
                   : `at a ${(swr * 100).toFixed(1)}% withdrawal rate`}
               </span>
             </div>
@@ -534,7 +551,7 @@ export default function App() {
               </span>
               <span className="stat__hint">
                 {mode === "barista"
-                  ? `Portfolio funds the gap after ${formatCurrency(baristaIncome)} income`
+                  ? `Portfolio funds the gap after ${formatCurrency(baristaIncomeN)} income`
                   : mode === "expat"
                   ? `${country} at ${Math.round(colFactor * 100)}% of US costs`
                   : "Funded by your portfolio"}
@@ -549,7 +566,7 @@ export default function App() {
             <div className="milestones__row">
               {MILESTONES.map((m) => {
                 const amount = (baseSpending / swr) * m.factor * taxFactor;
-                const hit = startingBalance >= amount;
+                const hit = startingBalanceN >= amount;
                 return (
                   <div className="milestone" key={m.key}>
                     <span className="milestone__dot" style={{ background: m.color, opacity: hit ? 1 : 0.4 }} />
@@ -619,21 +636,21 @@ export default function App() {
             ) : (
               <>A 20% market crash in your first 3 years would delay FIRE by about{" "}
                 <strong>{stress.delay} year{stress.delay === 1 ? "" : "s"}</strong>{" "}
-                (age {currentAge + (stress.stressed ?? 0)} instead of {currentAge + (stress.baseline ?? 0)}).</>
+                (age {currentAgeN + (stress.stressed ?? 0)} instead of {currentAgeN + (stress.baseline ?? 0)}).</>
             )}
           </div>
 
           <div className="exittax">
             <div className="exittax__head">
-              <span className="field__label">🏝️ State tax escape (exit-tax estimate)</span>
+              <span className="field__label">🏝️ State tax escape (change of residency)</span>
             </div>
             <div className="grid">
               <label className="field">
                 <span className="field__label">Leaving</span>
                 <div className="field__input">
                   <select value={fromState} onChange={(e) => setFromState(e.target.value)}>
-                    {STATES.map((s) => (
-                      <option key={s.code} value={s.code}>{s.name} ({Math.round(s.incomeRate * 1000) / 10}%)</option>
+                    {STATES.map((st) => (
+                      <option key={st.code} value={st.code}>{st.name} ({Math.round(st.incomeRate * 1000) / 10}%)</option>
                     ))}
                   </select>
                 </div>
@@ -642,39 +659,72 @@ export default function App() {
                 <span className="field__label">Moving to</span>
                 <div className="field__input">
                   <select value={toState} onChange={(e) => setToState(e.target.value)}>
-                    {STATES.map((s) => (
-                      <option key={s.code} value={s.code}>{s.name} ({Math.round(s.incomeRate * 1000) / 10}%)</option>
+                    {STATES.map((st) => (
+                      <option key={st.code} value={st.code}>{st.name} ({Math.round(st.incomeRate * 1000) / 10}%)</option>
                     ))}
                   </select>
                 </div>
               </label>
             </div>
             <div className="grid">
-              <NumberField label="Taxable income" value={taxableIncome} onChange={setTaxableIncome} prefix="$" />
-              <NumberField label="Unrealized gains to sell" value={unrealizedGains} onChange={setUnrealizedGains} prefix="$" />
+              <NumberField label="Taxable income" value={taxableIncome} onChange={setTaxableIncome} placeholder={`${EXAMPLES.taxableIncome}`} prefix="$" />
+              <NumberField label="Days/yr in new state" value={residencyDays} onChange={setResidencyDays} placeholder={`${EXAMPLES.residencyDays}`} step={1} suffix="days" />
             </div>
-            <div className="exittax__stats">
-              <div className="estat">
-                <span className="estat__label">One-time exit tax</span>
-                <span className="estat__value estat__value--warn">{formatCurrency(exit.oneTimeExitTax)}</span>
-                <span className="estat__hint">{exit.from.name} tax on realizing gains before you move</span>
+
+            <div className={`residency ${residencyOk ? "residency--ok" : "residency--warn"}`}>
+              {residencyOk ? (
+                <>✓ At {residencyDaysN} days you generally clear the <strong>183-day rule</strong> to
+                establish residency in {exit.to.name} and break {exit.from.name} residency.</>
+              ) : (
+                <>⚠ {residencyDaysN} days likely isn&apos;t enough. Most states use a{" "}
+                <strong>183-day rule</strong>; spend fewer and {exit.from.name} may still tax you as a
+                resident. Sever ties too (license, voter reg, home).</>
+              )}
+            </div>
+
+            <label className="toggle toggle--sm">
+              <input
+                type="checkbox"
+                checked={sellBeforeMove}
+                onChange={(e) => setSellBeforeMove(e.target.checked)}
+              />
+              <span className="toggle__track" aria-hidden="true">
+                <span className="toggle__thumb" />
+              </span>
+              <span className="toggle__text">
+                <strong>I&apos;ll sell appreciated assets before moving</strong>
+                <small>Optional — only then does {exit.from.name} tax those gains. It isn&apos;t automatic.</small>
+              </span>
+            </label>
+
+            {sellBeforeMove && (
+              <div className="grid">
+                <NumberField label="Unrealized gains to sell" value={unrealizedGains} onChange={setUnrealizedGains} placeholder={`${EXAMPLES.unrealizedGains}`} prefix="$" />
               </div>
+            )}
+
+            <div className="exittax__stats">
               <div className="estat">
                 <span className="estat__label">Annual income-tax savings</span>
                 <span className="estat__value estat__value--good">{formatCurrency(exit.annualIncomeTaxSavings)}/yr</span>
                 <span className="estat__hint">{exit.from.name} {Math.round(exit.from.incomeRate * 1000) / 10}% → {exit.to.name} {Math.round(exit.to.incomeRate * 1000) / 10}%</span>
               </div>
               <div className="estat">
+                <span className="estat__label">One-time tax if you sell first</span>
+                <span className="estat__value estat__value--warn">{formatCurrency(exit.oneTimeExitTax)}</span>
+                <span className="estat__hint">{sellBeforeMove ? `${exit.from.name} tax on realized gains` : "Off — gains not sold as a resident"}</span>
+              </div>
+              <div className="estat">
                 <span className="estat__label">30-year net savings</span>
                 <span className="estat__value estat__value--good">{formatCurrency(exit.lifetimeSavings)}</span>
-                <span className="estat__hint">After the one-time exit tax</span>
+                <span className="estat__hint">After any one-time tax</span>
               </div>
             </div>
             <p className="muted-sm">
-              Estimates use simplified top-of-scale state rates. Many high-tax states tax
-              capital gains as ordinary income; there is no general &quot;wealth exit
-              tax&quot; today, but realizing gains while still a resident is taxed by that
-              state. Confirm with a tax professional.
+              Estimates use simplified top-of-scale state rates. There is no general
+              &quot;wealth exit tax&quot; for leaving a state — what matters is tax on income
+              or gains you earn/realize <em>while still a resident</em>, so residency timing
+              (the 183-day rule) drives this. Confirm with a tax professional.
             </p>
           </div>
 
